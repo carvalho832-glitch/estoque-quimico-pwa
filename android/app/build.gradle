@@ -4,7 +4,7 @@ android {
     namespace = "br.com.quimstock.app"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "br.com.quimstock.app.qrteste"
+        applicationId "br.com.quimstock.app.qr"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 15
