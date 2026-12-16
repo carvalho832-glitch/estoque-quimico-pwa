@@ -289,89 +289,95 @@ export default function InventorySession({ open, products, onClose }: InventoryS
     setScannerOpen(true);
   }
 
-  function countQrCode(rawValue: string) {
-    try {
-      const qr = parseInventoryQr(rawValue);
-      const matchingRows = session.rows.filter(
+  function countQrCode(qr: ReturnType<typeof parseInventoryQr>) {
+    const matchingRows = session.rows.filter(
+      (row) => normalize(row.ecode) === qr.ecode && normalize(row.batch) === qr.batch,
+    );
+    const targetRow = matchingRows.find((row) => !row.protectedInUse) ?? matchingRows[0];
+    const knownProduct = products.find((product) => normalize(product.ecode) === qr.ecode);
+    const rowId = targetRow?.productId ?? `not-registered:${qr.ecode}:${qr.batch}`;
+    const nextQuantity = (targetRow?.countedQuantity ?? 0) + 1;
+
+    setSession((current) => {
+      const currentMatches = current.rows.filter(
         (row) => normalize(row.ecode) === qr.ecode && normalize(row.batch) === qr.batch,
       );
-      const targetRow = matchingRows.find((row) => !row.protectedInUse) ?? matchingRows[0];
-      const knownProduct = products.find((product) => normalize(product.ecode) === qr.ecode);
-      const rowId = targetRow?.productId ?? `not-registered:${qr.ecode}:${qr.batch}`;
-      const nextQuantity = (targetRow?.countedQuantity ?? 0) + 1;
+      const currentTarget = currentMatches.find((row) => !row.protectedInUse) ?? currentMatches[0];
 
-      setSession((current) => {
-        const currentMatches = current.rows.filter(
-          (row) => normalize(row.ecode) === qr.ecode && normalize(row.batch) === qr.batch,
-        );
-        const currentTarget = currentMatches.find((row) => !row.protectedInUse) ?? currentMatches[0];
-
-        if (currentTarget) {
-          return {
-            ...current,
-            status: 'counting',
-            rows: current.rows.map((row) => (
-              row.productId === currentTarget.productId
-                ? {
-                    ...row,
-                    countedQuantity: row.countedQuantity + 1,
-                    qrCount: (row.qrCount ?? 0) + 1,
-                  }
-                : row
-            )),
-          };
-        }
-
-        const existingUnknown = current.rows.find((row) => row.productId === rowId);
-        if (existingUnknown) {
-          return {
-            ...current,
-            status: 'counting',
-            rows: current.rows.map((row) => (
-              row.productId === rowId
-                ? {
-                    ...row,
-                    countedQuantity: row.countedQuantity + 1,
-                    qrCount: (row.qrCount ?? 0) + 1,
-                  }
-                : row
-            )),
-          };
-        }
-
-        const newRow: TemporaryInventoryRow = {
-          productId: rowId,
-          ecode: qr.ecode,
-          name: knownProduct?.name ?? 'Produto não cadastrado',
-          batch: qr.batch,
-          expiryDate: '',
-          systemQuantity: 0,
-          countedQuantity: 1,
-          qrCount: 1,
-          manualCount: 0,
-          manualReasons: [],
-          registeredAtStart: false,
-          protectedInUse: false,
+      if (currentTarget) {
+        return {
+          ...current,
+          status: 'counting',
+          rows: current.rows.map((row) => (
+            row.productId === currentTarget.productId
+              ? {
+                  ...row,
+                  countedQuantity: row.countedQuantity + 1,
+                  qrCount: (row.qrCount ?? 0) + 1,
+                }
+              : row
+          )),
         };
-
-        return { ...current, status: 'counting', rows: [...current.rows, newRow] };
-      });
-
-      if (targetRow) {
-        if (targetRow.protectedInUse) {
-          setMessage(`${targetRow.name}, lote ${qr.batch}: leitura registrada, mas o item está marcado como Em uso e será preservado.`);
-        } else {
-          setMessage(`${targetRow.name}, lote ${qr.batch}: ${nextQuantity} unidade(s) encontrada(s) fisicamente.`);
-        }
-      } else if (knownProduct) {
-        setMessage(`Lote ${qr.batch} do E-code ${qr.ecode} não fazia parte da fotografia inicial. A leitura foi separada para revisão.`);
-      } else {
-        setMessage(`E-code ${qr.ecode}, lote ${qr.batch}, não estava cadastrado no início do inventário. A leitura foi separada para revisão.`);
       }
-    } catch (error) {
-      console.error(error);
-      setMessage(error instanceof Error ? error.message : 'O QR Code lido não possui o formato esperado.');
+
+      const existingUnknown = current.rows.find((row) => row.productId === rowId);
+      if (existingUnknown) {
+        return {
+          ...current,
+          status: 'counting',
+          rows: current.rows.map((row) => (
+            row.productId === rowId
+              ? {
+                  ...row,
+                  countedQuantity: row.countedQuantity + 1,
+                  qrCount: (row.qrCount ?? 0) + 1,
+                }
+              : row
+          )),
+        };
+      }
+
+      const newRow: TemporaryInventoryRow = {
+        productId: rowId,
+        ecode: qr.ecode,
+        name: knownProduct?.name ?? 'Produto não cadastrado',
+        batch: qr.batch,
+        expiryDate: '',
+        systemQuantity: 0,
+        countedQuantity: 1,
+        qrCount: 1,
+        manualCount: 0,
+        manualReasons: [],
+        registeredAtStart: false,
+        protectedInUse: false,
+      };
+
+      return { ...current, status: 'counting', rows: [...current.rows, newRow] };
+    });
+
+    if (targetRow) {
+      if (targetRow.protectedInUse) {
+        setMessage(`${targetRow.name}, lote ${qr.batch}: leitura registrada, mas o item está marcado como Em uso e será preservado.`);
+      } else {
+        setMessage(`${targetRow.name}, lote ${qr.batch}: ${nextQuantity} unidade(s) encontrada(s) fisicamente.`);
+      }
+    } else if (knownProduct) {
+      setMessage(`Lote ${qr.batch} do E-code ${qr.ecode} não fazia parte da fotografia inicial. A leitura foi separada para revisão.`);
+    } else {
+      setMessage(`E-code ${qr.ecode}, lote ${qr.batch}, não estava cadastrado no início do inventário. A leitura foi separada para revisão.`);
     }
+    return {
+      name: targetRow?.name ?? knownProduct?.name ?? 'Produto não cadastrado',
+      ecode: qr.ecode,
+      batch: qr.batch,
+      expiry: formatExpiryDate(targetRow?.expiryDate || qr.expiryDate || ''),
+      quantity: nextQuantity,
+      note: targetRow?.protectedInUse
+        ? 'Produto em uso. O registro no estoque será preservado.'
+        : !targetRow || targetRow.registeredAtStart === false
+          ? 'Lote fora da lista inicial do inventário. Será separado para revisão.'
+          : undefined,
+    };
   }
 
   function addManualProduct(entry: ManualInventoryEntry): boolean {

@@ -1,6 +1,7 @@
 import { BrowserQRCodeReader } from '@zxing/browser';
 import { useEffect, useRef, useState } from 'react';
 import { parseInventoryQr } from '../lib/qr';
+import type { InventoryQrData } from '../types';
 import './InventoryQrScanner.css';
 
 type ScannerControls = {
@@ -8,17 +9,20 @@ type ScannerControls = {
 };
 
 type InventoryQrScannerProps = {
-  onDetected: (rawValue: string) => void;
+  onDetected: (qr: InventoryQrData) => InventoryScanConfirmation;
   onClose: () => void;
 };
 
-type ScanConfirmation = {
+export type InventoryScanConfirmation = {
+  name: string;
   ecode: string;
   batch: string;
+  expiry: string;
+  quantity: number;
+  note?: string;
 };
 
 const SAME_CODE_RELEASE_DELAY_MS = 950;
-const CONFIRMATION_VISIBLE_MS = 3000;
 
 type SafariWindow = Window & typeof globalThis & {
   webkitAudioContext?: typeof AudioContext;
@@ -31,25 +35,25 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
   const blockedRawRef = useRef('');
   const lastResultAtRef = useRef(0);
   const audioContextRef = useRef<AudioContext | null>(null);
-  const confirmationTimerRef = useRef<number | null>(null);
+  const awaitingConfirmationRef = useRef(false);
+  const okButtonRef = useRef<HTMLButtonElement | null>(null);
   const [status, setStatus] = useState('Abrindo câmera traseira...');
   const [error, setError] = useState('');
-  const [confirmation, setConfirmation] = useState<ScanConfirmation | null>(null);
+  const [confirmation, setConfirmation] = useState<InventoryScanConfirmation | null>(null);
 
   useEffect(() => {
     onDetectedRef.current = onDetected;
   }, [onDetected]);
 
-  function showScanConfirmation(nextConfirmation: ScanConfirmation) {
-    if (confirmationTimerRef.current !== null) {
-      window.clearTimeout(confirmationTimerRef.current);
-    }
+  useEffect(() => {
+    if (confirmation) okButtonRef.current?.focus({ preventScroll: true });
+  }, [confirmation]);
 
-    setConfirmation(nextConfirmation);
-    confirmationTimerRef.current = window.setTimeout(() => {
-      setConfirmation(null);
-      confirmationTimerRef.current = null;
-    }, CONFIRMATION_VISIBLE_MS);
+  function resumeScanner() {
+    if (!awaitingConfirmationRef.current) return;
+    awaitingConfirmationRef.current = false;
+    setConfirmation(null);
+    setStatus('Pronto para o próximo item');
   }
 
   function playConfirmationBeep() {
@@ -105,7 +109,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
         && Date.now() - lastResultAtRef.current > SAME_CODE_RELEASE_DELAY_MS
       ) {
         blockedRawRef.current = '';
-        if (mounted) setStatus('Pronto para o próximo item');
+        if (mounted && !awaitingConfirmationRef.current) setStatus('Pronto para o próximo item');
       }
     }, 200);
 
@@ -131,6 +135,10 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
             if (!rawValue) return;
 
             const now = Date.now();
+            if (awaitingConfirmationRef.current) {
+              if (rawValue === blockedRawRef.current) lastResultAtRef.current = now;
+              return;
+            }
             lastResultAtRef.current = now;
 
             if (rawValue === blockedRawRef.current) {
@@ -142,14 +150,14 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
 
             try {
               const qr = parseInventoryQr(rawValue);
-              onDetectedRef.current(rawValue);
-              showScanConfirmation({ ecode: qr.ecode, batch: qr.batch });
+              awaitingConfirmationRef.current = true;
+              setConfirmation(onDetectedRef.current(qr));
               playConfirmationBeep();
-              setStatus('Item contabilizado. Aponte para o próximo QR Code.');
+              setStatus('Leitura pausada. Confira o produto e toque em OK.');
 
               if ('vibrate' in navigator) navigator.vibrate(60);
             } catch (parseError) {
-              onDetectedRef.current(rawValue);
+              awaitingConfirmationRef.current = false;
               setConfirmation(null);
               setStatus(
                 parseError instanceof Error
@@ -166,7 +174,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
         }
 
         controlsRef.current = controls;
-        setStatus('Aponte a câmera para o primeiro QR Code');
+        if (!awaitingConfirmationRef.current) setStatus('Aponte a câmera para o primeiro QR Code');
       } catch (scannerError) {
         console.error(scannerError);
         if (!mounted) return;
@@ -187,10 +195,6 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
     return () => {
       mounted = false;
       window.clearInterval(releaseTimer);
-      if (confirmationTimerRef.current !== null) {
-        window.clearTimeout(confirmationTimerRef.current);
-        confirmationTimerRef.current = null;
-      }
       controlsRef.current?.stop();
       controlsRef.current = null;
       void audioContextRef.current?.close().catch(() => undefined);
@@ -199,10 +203,6 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
   }, []);
 
   function closeScanner() {
-    if (confirmationTimerRef.current !== null) {
-      window.clearTimeout(confirmationTimerRef.current);
-      confirmationTimerRef.current = null;
-    }
     controlsRef.current?.stop();
     controlsRef.current = null;
     void audioContextRef.current?.close().catch(() => undefined);
@@ -222,7 +222,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
           <button type="button" className="inventory-scanner-close" onClick={closeScanner} aria-label="Fechar leitor">✕</button>
         </header>
 
-        <div className="inventory-scanner-view">
+        <div className={confirmation ? 'inventory-scanner-view is-reviewing' : 'inventory-scanner-view'}>
           <video ref={videoRef} muted playsInline autoPlay />
           <div className="inventory-scanner-mask" aria-hidden="true">
             <div className="inventory-scanner-frame">
@@ -230,18 +230,27 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
             </div>
           </div>
 
-          {confirmation && (
-            <div className="inventory-scan-confirmation" role="status" aria-live="polite">
-              <span className="inventory-scan-confirmation-icon" aria-hidden="true">✓</span>
-              <div className="inventory-scan-confirmation-copy">
-                <strong>QR contabilizado</strong>
-                <span>E-code: <b>{confirmation.ecode}</b></span>
-                <span>Lote: <b>{confirmation.batch}</b></span>
-              </div>
-              <span className="inventory-scan-confirmation-unit">+1</span>
-            </div>
-          )}
+
         </div>
+
+        {confirmation && (
+          <section className="inventory-scan-confirmation" aria-labelledby="inventory-scan-product">
+            <header>
+              <span className="eyebrow">QR CONTABILIZADO · LEITURA PAUSADA</span>
+              <h3 id="inventory-scan-product">{confirmation.name}</h3>
+            </header>
+            <dl>
+              <div><dt>E-code</dt><dd>{confirmation.ecode}</dd></div>
+              <div><dt>Lote</dt><dd>{confirmation.batch}</dd></div>
+              <div><dt>Validade</dt><dd>{confirmation.expiry}</dd></div>
+              <div><dt>Total contado</dt><dd>{confirmation.quantity}</dd></div>
+            </dl>
+            {confirmation.note && <p>{confirmation.note}</p>}
+            <button ref={okButtonRef} type="button" className="inventory-scanner-finish" onClick={resumeScanner}>
+              OK, liberar próxima leitura
+            </button>
+          </section>
+        )}
 
         <p className={error ? 'inventory-scanner-status inventory-scanner-error' : 'inventory-scanner-status'}>
           {error || status}
