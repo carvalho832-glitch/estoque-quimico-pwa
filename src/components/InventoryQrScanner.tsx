@@ -1,5 +1,5 @@
 import { BrowserQRCodeReader } from '@zxing/browser';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { parseInventoryQr } from '../lib/qr';
 import type { InventoryQrData } from '../types';
 import './InventoryQrScanner.css';
@@ -11,7 +11,10 @@ type ScannerControls = {
 type InventoryQrScannerProps = {
   onDetected: (qr: InventoryQrData) => InventoryScanConfirmation;
   onClose: () => void;
+  onRegister: (qr: InventoryQrData, fields: InventoryRegistrationFields) => Promise<string>;
 };
+
+export type InventoryRegistrationFields = { name: string; expiryDate: string; location: string };
 
 export type InventoryScanConfirmation = {
   name: string;
@@ -20,6 +23,7 @@ export type InventoryScanConfirmation = {
   expiry: string;
   quantity: number;
   note?: string;
+  registration?: { qr: InventoryQrData; defaults: InventoryRegistrationFields };
 };
 
 const SAME_CODE_RELEASE_DELAY_MS = 950;
@@ -28,7 +32,7 @@ type SafariWindow = Window & typeof globalThis & {
   webkitAudioContext?: typeof AudioContext;
 };
 
-export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrScannerProps) {
+export default function InventoryQrScanner({ onDetected, onClose, onRegister }: InventoryQrScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const controlsRef = useRef<ScannerControls | null>(null);
   const onDetectedRef = useRef(onDetected);
@@ -36,6 +40,10 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
   const lastResultAtRef = useRef(0);
   const audioContextRef = useRef<AudioContext | null>(null);
   const awaitingConfirmationRef = useRef(false);
+  const savingRef = useRef(false);
+  const [registration, setRegistration] = useState<InventoryRegistrationFields | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [registrationError, setRegistrationError] = useState('');
   const okButtonRef = useRef<HTMLButtonElement | null>(null);
   const [status, setStatus] = useState('Abrindo câmera traseira...');
   const [error, setError] = useState('');
@@ -49,11 +57,30 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
     if (confirmation) okButtonRef.current?.focus({ preventScroll: true });
   }, [confirmation]);
 
-  function resumeScanner() {
+  function resumeScanner(message = 'Pronto para o próximo item') {
     if (!awaitingConfirmationRef.current) return;
     awaitingConfirmationRef.current = false;
     setConfirmation(null);
-    setStatus('Pronto para o próximo item');
+    setRegistration(null);
+    setRegistrationError('');
+    setStatus(message);
+  }
+
+  async function submitRegistration(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!confirmation?.registration || !registration || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setRegistrationError('');
+    try {
+      const message = await onRegister(confirmation.registration.qr, registration);
+      resumeScanner(message);
+    } catch (error) {
+      setRegistrationError(error instanceof Error ? error.message : 'Não foi possível cadastrar o produto.');
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   }
 
   function playConfirmationBeep() {
@@ -203,6 +230,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
   }, []);
 
   function closeScanner() {
+    if (savingRef.current) return;
     controlsRef.current?.stop();
     controlsRef.current = null;
     void audioContextRef.current?.close().catch(() => undefined);
@@ -219,7 +247,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
             <h2>Leia os produtos do estoque</h2>
             <p>Cada leitura soma uma unidade pelo conjunto E-code + lote.</p>
           </div>
-          <button type="button" className="inventory-scanner-close" onClick={closeScanner} aria-label="Fechar leitor">✕</button>
+          <button type="button" className="inventory-scanner-close" onClick={closeScanner} disabled={saving} aria-label="Fechar leitor">✕</button>
         </header>
 
         <div className={confirmation ? 'inventory-scanner-view is-reviewing' : 'inventory-scanner-view'}>
@@ -236,7 +264,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
         {confirmation && (
           <section className="inventory-scan-confirmation" aria-labelledby="inventory-scan-product">
             <header>
-              <span className="eyebrow">QR CONTABILIZADO · LEITURA PAUSADA</span>
+              <span className="eyebrow">{confirmation.registration ? 'PRODUTO NÃO CADASTRADO' : 'QR CONTABILIZADO · LEITURA PAUSADA'}</span>
               <h3 id="inventory-scan-product">{confirmation.name}</h3>
             </header>
             <dl>
@@ -246,9 +274,32 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
               <div><dt>Total contado</dt><dd>{confirmation.quantity}</dd></div>
             </dl>
             {confirmation.note && <p>{confirmation.note}</p>}
-            <button ref={okButtonRef} type="button" className="inventory-scanner-finish" onClick={resumeScanner}>
-              OK, liberar próxima leitura
-            </button>
+            {registration ? (
+              <form className="inventory-scan-registration" onSubmit={submitRegistration}>
+                <label>Nome do produto
+                  <input required value={registration.name} onChange={(event) => setRegistration({ ...registration, name: event.target.value })} disabled={saving} />
+                </label>
+                <label>Validade
+                  <input type="date" required value={registration.expiryDate} onChange={(event) => setRegistration({ ...registration, expiryDate: event.target.value })} disabled={saving} />
+                </label>
+                <label>Prateleira
+                  <input required value={registration.location} onChange={(event) => setRegistration({ ...registration, location: event.target.value })} disabled={saving} />
+                </label>
+                <p>A confirmação dá entrada no estoque oficial agora.</p>
+                {registrationError && <p role="alert">{registrationError}</p>}
+                <button className="inventory-scanner-finish" type="submit" disabled={saving}>{saving ? 'Registrando entrada...' : 'Cadastrar e dar entrada'}</button>
+                <button className="inventory-scanner-secondary" type="button" disabled={saving} onClick={() => { setRegistration(null); setRegistrationError(''); }}>Voltar ao card</button>
+              </form>
+            ) : (
+              <>
+                {confirmation.registration && (
+                  <button type="button" className="inventory-scanner-finish" onClick={() => setRegistration(confirmation.registration?.defaults ?? null)}>Cadastrar agora</button>
+                )}
+                <button ref={okButtonRef} type="button" className={confirmation.registration ? 'inventory-scanner-secondary' : 'inventory-scanner-finish'} onClick={() => resumeScanner()}>
+                  {confirmation.registration ? 'Deixar pendente por enquanto' : 'OK, liberar próxima leitura'}
+                </button>
+              </>
+            )}
           </section>
         )}
 
@@ -260,7 +311,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
           Para contar outra unidade com o mesmo QR, afaste a etiqueta da câmera e aproxime novamente.
         </p>
 
-        <button type="button" className="inventory-scanner-finish" onClick={closeScanner}>
+        <button type="button" className="inventory-scanner-finish" onClick={closeScanner} disabled={saving}>
           Voltar para a lista temporária
         </button>
       </section>

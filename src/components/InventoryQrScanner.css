@@ -256,3 +256,9 @@
     width: 100%;
   }
 }
+
+.inventory-scan-registration { display: grid; gap: 9px; margin-top: 14px; }
+.inventory-scan-registration label { display: grid; gap: 4px; font-weight: 650; }
+.inventory-scan-registration input { min-width: 0; width: 100%; min-height: 42px; padding: 8px; border: 1px solid #87a99c; border-radius: 8px; }
+.inventory-scan-registration [role="alert"] { color: #8a2c21; }
+.inventory-scanner-secondary { width: 100%; min-height: 44px; margin-top: 6px; border: 0; border-radius: 8px; color: #214b64; background: #e7f3f9; }

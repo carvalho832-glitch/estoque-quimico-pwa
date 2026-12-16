@@ -9,7 +9,7 @@ import InventoryManualEntry, {
   type ManualInventoryEntry,
   type PendingInventoryLot,
 } from './InventoryManualEntry';
-import InventoryQrScanner from './InventoryQrScanner';
+import InventoryQrScanner, { type InventoryRegistrationFields } from './InventoryQrScanner';
 import './InventorySession.css';
 
 type InventoryStatus = 'ready' | 'counting' | 'review';
@@ -28,6 +28,7 @@ export type TemporaryInventoryRow = {
   manualCount?: number;
   manualReasons?: ManualEntryReason[];
   registeredAtStart: boolean;
+  enteredDuringInventory?: boolean;
   protectedInUse: boolean;
 };
 
@@ -41,6 +42,7 @@ type InventorySessionProps = {
   open: boolean;
   products: Product[];
   onClose: () => void;
+  onEntrySaved?: (product: Product) => void;
 };
 
 const STORAGE_KEY = 'quimstock-temporary-inventory-v2';
@@ -139,7 +141,7 @@ function productToInventoryRow(product: Product): TemporaryInventoryRow {
   };
 }
 
-export default function InventorySession({ open, products, onClose }: InventorySessionProps) {
+export default function InventorySession({ open, products, onClose, onEntrySaved }: InventorySessionProps) {
   const [session, setSession] = useState<TemporaryInventorySession>(() => loadSession());
   const [message, setMessage] = useState('');
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -260,7 +262,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
 
   const missingCount = useMemo(
     () => session.rows.filter(
-      (row) => row.registeredAtStart && !row.protectedInUse && row.countedQuantity === 0,
+      (row) => row.registeredAtStart && !row.protectedInUse && !row.enteredDuringInventory && row.countedQuantity === 0,
     ).length,
     [session.rows],
   );
@@ -342,7 +344,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
         ecode: qr.ecode,
         name: knownProduct?.name ?? 'Produto não cadastrado',
         batch: qr.batch,
-        expiryDate: '',
+        expiryDate: qr.expiryDate || '',
         systemQuantity: 0,
         countedQuantity: 1,
         qrCount: 1,
@@ -372,12 +374,65 @@ export default function InventorySession({ open, products, onClose }: InventoryS
       batch: qr.batch,
       expiry: formatExpiryDate(targetRow?.expiryDate || qr.expiryDate || ''),
       quantity: nextQuantity,
+      registration: !targetRow?.registeredAtStart && !products.some(
+        (product) => normalize(product.ecode) === qr.ecode && normalize(product.batch) === qr.batch,
+      ) ? {
+        qr,
+        defaults: { name: knownProduct?.name ?? '', expiryDate: targetRow?.expiryDate || qr.expiryDate || '', location: knownProduct?.location ?? '' },
+      } : undefined,
       note: targetRow?.protectedInUse
         ? 'Produto em uso. O registro no estoque será preservado.'
         : !targetRow || targetRow.registeredAtStart === false
-          ? 'Lote fora da lista inicial do inventário. Será separado para revisão.'
+          ? 'Cadastre agora para dar entrada no estoque ou deixe pendente para depois.'
           : undefined,
     };
+  }
+
+  async function registerScannedProduct(qr: ReturnType<typeof parseInventoryQr>, fields: InventoryRegistrationFields) {
+    const name = fields.name.trim();
+    const location = fields.location.trim();
+    const expiryDate = fields.expiryDate.trim();
+    const [year, month, day] = expiryDate.split('-').map(Number);
+    const date = new Date(Date.UTC(year, month - 1, day));
+    if (!name || !location || !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate)
+      || date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+      throw new Error('Informe o nome, uma validade válida e a prateleira.');
+    }
+    const matches = (item: { ecode: string; batch: string }) => (
+      normalize(item.ecode) === qr.ecode && normalize(item.batch) === qr.batch
+    );
+    const row = session.rows.find(matches);
+    if (session.status !== 'counting' || !row || row.registeredAtStart || row.countedQuantity < 1) {
+      throw new Error('O lote não está pendente nesta contagem.');
+    }
+    const existing = (await listProducts()).filter(matches);
+    if (existing.length) {
+      throw new Error('Este E-code e lote já estão no estoque. Volte ao inventário para conferir, sem dar entrada outra vez.');
+    }
+    const timestamp = new Date().toISOString();
+    const product: Product = {
+      id: createCanonicalProductId({ ecode: qr.ecode, batch: qr.batch, name }),
+      name, location, expiryDate, ecode: qr.ecode, batch: qr.batch,
+      docmat: qr.docmat, supplierBatch: qr.supplierBatch, packageVolume: qr.packageVolume,
+      qrPrefix: qr.prefix, qrRaw: qr.raw,
+      quantity: row.countedQuantity, notes: '', availabilityStatus: 'stock',
+      createdAt: timestamp, updatedAt: timestamp,
+    };
+    const result = await saveProductsBatch([product]);
+    setSession((current) => ({
+      ...current,
+      rows: current.rows.map((item) => item.productId === row.productId ? {
+        ...item, productId: product.id, name, location, expiryDate,
+        systemQuantity: product.quantity, registeredAtStart: true, enteredDuringInventory: true,
+        newLotSourceId: undefined,
+      } : item),
+    }));
+    onEntrySaved?.(product);
+    const message = result.syncState === 'pending'
+      ? 'Entrada salva no aparelho. Aguardando sincronização.'
+      : 'Entrada registrada no estoque. Pronto para o próximo item.';
+    setMessage(message);
+    return message;
   }
 
   function addManualProduct(entry: ManualInventoryEntry): boolean {
@@ -567,7 +622,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
 
     if (
       (session.status !== 'ready' || session.rows.length > 0)
-      && !window.confirm('Cancelar e apagar toda a conferência temporária? O estoque oficial não será alterado.')
+      && !window.confirm('Cancelar e apagar a conferência temporária? As entradas que você já cadastrou ficam no estoque.')
     ) {
       return;
     }
@@ -577,7 +632,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
     setResolvingRowId(null);
     setSession(EMPTY_SESSION);
     window.localStorage.removeItem(STORAGE_KEY);
-    setMessage('Inventário temporário cancelado. Nenhum dado do estoque oficial foi modificado.');
+    setMessage('Inventário temporário cancelado. As entradas já cadastradas continuam no estoque oficial.');
   }
 
   async function updateStock() {
@@ -592,7 +647,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
 
     const newLotRows = session.rows.filter((row) => isNewLotReady(row, productsById));
     const stockRows = session.rows.filter((row) => row.registeredAtStart && !row.protectedInUse);
-    const missingRows = stockRows.filter((row) => row.countedQuantity === 0);
+    const missingRows = stockRows.filter((row) => row.countedQuantity === 0 && !row.enteredDuringInventory);
     const changedRows = stockRows.filter(
       (row) => row.countedQuantity > 0 && row.countedQuantity !== row.systemQuantity,
     );
@@ -711,7 +766,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
   return (
     <div className="inventory-window-backdrop" role="presentation">
       {scannerOpen && session.status === 'counting' && (
-        <InventoryQrScanner onDetected={countQrCode} onClose={() => setScannerOpen(false)} />
+        <InventoryQrScanner onDetected={countQrCode} onRegister={registerScannedProduct} onClose={() => setScannerOpen(false)} />
       )}
 
       {manualEntryOpen && session.status !== 'ready' && (
@@ -767,7 +822,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
           <div className="inventory-start-state">
             <div className="inventory-start-icon" aria-hidden="true">▦</div>
             <h3>Começar uma nova conferência completa</h3>
-            <p>Ao iniciar, o QuimStock cria uma fotografia temporária do estoque. A lista oficial só muda depois da revisão e confirmação final.</p>
+            <p>Ao iniciar, o QuimStock guarda a lista inicial. As diferenças entram na revisão final. Produtos novos podem receber entrada imediata pelo cartão do QR.</p>
             <button className="inventory-main-action" type="button" onClick={startInventory}>Iniciar inventário</button>
           </div>
         ) : (
@@ -860,10 +915,11 @@ export default function InventorySession({ open, products, onClose }: InventoryS
                                   </button>
                                 )}
                               </div>
-                            ) : row.countedQuantity === 0 ? (
+                            ) : row.countedQuantity === 0 && !row.enteredDuringInventory ? (
                               <span className="inventory-source-badge manual">Não encontrado</span>
                             ) : (
                               <>
+                                {row.enteredDuringInventory && <span className="inventory-source-badge">Entrada registrada</span>}
                                 {hasQr && <span className="inventory-source-badge qr">QR</span>}
                                 {hasManual && (
                                   <span className="inventory-source-badge manual" title={manualTitle || 'Inclusão manual'}>
