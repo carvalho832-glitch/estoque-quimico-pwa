@@ -60,7 +60,7 @@ export default function InventoryFeature() {
         host,
       )}
 
-      <InventorySession open={open} products={products} onClose={() => setOpen(false)} />
+      <InventorySession open={open} products={products} onEntrySaved={(product) => setProducts((current) => [...current.filter((item) => item.id !== product.id), product])} onClose={() => setOpen(false)} />
     </>
   );
 }

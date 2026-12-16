@@ -1,6 +1,7 @@
 import { BrowserQRCodeReader } from '@zxing/browser';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { parseInventoryQr } from '../lib/qr';
+import type { InventoryQrData } from '../types';
 import './InventoryQrScanner.css';
 
 type ScannerControls = {
@@ -8,48 +9,78 @@ type ScannerControls = {
 };
 
 type InventoryQrScannerProps = {
-  onDetected: (rawValue: string) => void;
+  onDetected: (qr: InventoryQrData) => InventoryScanConfirmation;
   onClose: () => void;
+  onRegister: (qr: InventoryQrData, fields: InventoryRegistrationFields) => Promise<string>;
 };
 
-type ScanConfirmation = {
+export type InventoryRegistrationFields = { name: string; expiryDate: string; location: string };
+
+export type InventoryScanConfirmation = {
+  name: string;
   ecode: string;
   batch: string;
+  expiry: string;
+  quantity: number;
+  note?: string;
+  registration?: { qr: InventoryQrData; defaults: InventoryRegistrationFields };
 };
 
 const SAME_CODE_RELEASE_DELAY_MS = 950;
-const CONFIRMATION_VISIBLE_MS = 3000;
 
 type SafariWindow = Window & typeof globalThis & {
   webkitAudioContext?: typeof AudioContext;
 };
 
-export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrScannerProps) {
+export default function InventoryQrScanner({ onDetected, onClose, onRegister }: InventoryQrScannerProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const controlsRef = useRef<ScannerControls | null>(null);
   const onDetectedRef = useRef(onDetected);
   const blockedRawRef = useRef('');
   const lastResultAtRef = useRef(0);
   const audioContextRef = useRef<AudioContext | null>(null);
-  const confirmationTimerRef = useRef<number | null>(null);
+  const awaitingConfirmationRef = useRef(false);
+  const savingRef = useRef(false);
+  const [registration, setRegistration] = useState<InventoryRegistrationFields | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [registrationError, setRegistrationError] = useState('');
+  const okButtonRef = useRef<HTMLButtonElement | null>(null);
   const [status, setStatus] = useState('Abrindo câmera traseira...');
   const [error, setError] = useState('');
-  const [confirmation, setConfirmation] = useState<ScanConfirmation | null>(null);
+  const [confirmation, setConfirmation] = useState<InventoryScanConfirmation | null>(null);
 
   useEffect(() => {
     onDetectedRef.current = onDetected;
   }, [onDetected]);
 
-  function showScanConfirmation(nextConfirmation: ScanConfirmation) {
-    if (confirmationTimerRef.current !== null) {
-      window.clearTimeout(confirmationTimerRef.current);
-    }
+  useEffect(() => {
+    if (confirmation) okButtonRef.current?.focus({ preventScroll: true });
+  }, [confirmation]);
 
-    setConfirmation(nextConfirmation);
-    confirmationTimerRef.current = window.setTimeout(() => {
-      setConfirmation(null);
-      confirmationTimerRef.current = null;
-    }, CONFIRMATION_VISIBLE_MS);
+  function resumeScanner(message = 'Pronto para o próximo item') {
+    if (!awaitingConfirmationRef.current) return;
+    awaitingConfirmationRef.current = false;
+    setConfirmation(null);
+    setRegistration(null);
+    setRegistrationError('');
+    setStatus(message);
+  }
+
+  async function submitRegistration(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!confirmation?.registration || !registration || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    setRegistrationError('');
+    try {
+      const message = await onRegister(confirmation.registration.qr, registration);
+      resumeScanner(message);
+    } catch (error) {
+      setRegistrationError(error instanceof Error ? error.message : 'Não foi possível cadastrar o produto.');
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
   }
 
   function playConfirmationBeep() {
@@ -105,7 +136,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
         && Date.now() - lastResultAtRef.current > SAME_CODE_RELEASE_DELAY_MS
       ) {
         blockedRawRef.current = '';
-        if (mounted) setStatus('Pronto para o próximo item');
+        if (mounted && !awaitingConfirmationRef.current) setStatus('Pronto para o próximo item');
       }
     }, 200);
 
@@ -131,6 +162,10 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
             if (!rawValue) return;
 
             const now = Date.now();
+            if (awaitingConfirmationRef.current) {
+              if (rawValue === blockedRawRef.current) lastResultAtRef.current = now;
+              return;
+            }
             lastResultAtRef.current = now;
 
             if (rawValue === blockedRawRef.current) {
@@ -142,14 +177,14 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
 
             try {
               const qr = parseInventoryQr(rawValue);
-              onDetectedRef.current(rawValue);
-              showScanConfirmation({ ecode: qr.ecode, batch: qr.batch });
+              awaitingConfirmationRef.current = true;
+              setConfirmation(onDetectedRef.current(qr));
               playConfirmationBeep();
-              setStatus('Item contabilizado. Aponte para o próximo QR Code.');
+              setStatus('Leitura pausada. Confira o produto e toque em OK.');
 
               if ('vibrate' in navigator) navigator.vibrate(60);
             } catch (parseError) {
-              onDetectedRef.current(rawValue);
+              awaitingConfirmationRef.current = false;
               setConfirmation(null);
               setStatus(
                 parseError instanceof Error
@@ -166,7 +201,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
         }
 
         controlsRef.current = controls;
-        setStatus('Aponte a câmera para o primeiro QR Code');
+        if (!awaitingConfirmationRef.current) setStatus('Aponte a câmera para o primeiro QR Code');
       } catch (scannerError) {
         console.error(scannerError);
         if (!mounted) return;
@@ -187,10 +222,6 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
     return () => {
       mounted = false;
       window.clearInterval(releaseTimer);
-      if (confirmationTimerRef.current !== null) {
-        window.clearTimeout(confirmationTimerRef.current);
-        confirmationTimerRef.current = null;
-      }
       controlsRef.current?.stop();
       controlsRef.current = null;
       void audioContextRef.current?.close().catch(() => undefined);
@@ -199,10 +230,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
   }, []);
 
   function closeScanner() {
-    if (confirmationTimerRef.current !== null) {
-      window.clearTimeout(confirmationTimerRef.current);
-      confirmationTimerRef.current = null;
-    }
+    if (savingRef.current) return;
     controlsRef.current?.stop();
     controlsRef.current = null;
     void audioContextRef.current?.close().catch(() => undefined);
@@ -219,10 +247,10 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
             <h2>Leia os produtos do estoque</h2>
             <p>Cada leitura soma uma unidade pelo conjunto E-code + lote.</p>
           </div>
-          <button type="button" className="inventory-scanner-close" onClick={closeScanner} aria-label="Fechar leitor">✕</button>
+          <button type="button" className="inventory-scanner-close" onClick={closeScanner} disabled={saving} aria-label="Fechar leitor">✕</button>
         </header>
 
-        <div className="inventory-scanner-view">
+        <div className={confirmation ? 'inventory-scanner-view is-reviewing' : 'inventory-scanner-view'}>
           <video ref={videoRef} muted playsInline autoPlay />
           <div className="inventory-scanner-mask" aria-hidden="true">
             <div className="inventory-scanner-frame">
@@ -230,18 +258,50 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
             </div>
           </div>
 
-          {confirmation && (
-            <div className="inventory-scan-confirmation" role="status" aria-live="polite">
-              <span className="inventory-scan-confirmation-icon" aria-hidden="true">✓</span>
-              <div className="inventory-scan-confirmation-copy">
-                <strong>QR contabilizado</strong>
-                <span>E-code: <b>{confirmation.ecode}</b></span>
-                <span>Lote: <b>{confirmation.batch}</b></span>
-              </div>
-              <span className="inventory-scan-confirmation-unit">+1</span>
-            </div>
-          )}
+
         </div>
+
+        {confirmation && (
+          <section className="inventory-scan-confirmation" aria-labelledby="inventory-scan-product">
+            <header>
+              <span className="eyebrow">{confirmation.registration ? 'PRODUTO NÃO CADASTRADO' : 'QR CONTABILIZADO · LEITURA PAUSADA'}</span>
+              <h3 id="inventory-scan-product">{confirmation.name}</h3>
+            </header>
+            <dl>
+              <div><dt>E-code</dt><dd>{confirmation.ecode}</dd></div>
+              <div><dt>Lote</dt><dd>{confirmation.batch}</dd></div>
+              <div><dt>Validade</dt><dd>{confirmation.expiry}</dd></div>
+              <div><dt>Total contado</dt><dd>{confirmation.quantity}</dd></div>
+            </dl>
+            {confirmation.note && <p>{confirmation.note}</p>}
+            {registration ? (
+              <form className="inventory-scan-registration" onSubmit={submitRegistration}>
+                <label>Nome do produto
+                  <input required value={registration.name} onChange={(event) => setRegistration({ ...registration, name: event.target.value })} disabled={saving} />
+                </label>
+                <label>Validade
+                  <input type="date" required value={registration.expiryDate} onChange={(event) => setRegistration({ ...registration, expiryDate: event.target.value })} disabled={saving} />
+                </label>
+                <label>Prateleira
+                  <input required value={registration.location} onChange={(event) => setRegistration({ ...registration, location: event.target.value })} disabled={saving} />
+                </label>
+                <p>A confirmação dá entrada no estoque oficial agora.</p>
+                {registrationError && <p role="alert">{registrationError}</p>}
+                <button className="inventory-scanner-finish" type="submit" disabled={saving}>{saving ? 'Registrando entrada...' : 'Cadastrar e dar entrada'}</button>
+                <button className="inventory-scanner-secondary" type="button" disabled={saving} onClick={() => { setRegistration(null); setRegistrationError(''); }}>Voltar ao card</button>
+              </form>
+            ) : (
+              <>
+                {confirmation.registration && (
+                  <button type="button" className="inventory-scanner-finish" onClick={() => setRegistration(confirmation.registration?.defaults ?? null)}>Cadastrar agora</button>
+                )}
+                <button ref={okButtonRef} type="button" className={confirmation.registration ? 'inventory-scanner-secondary' : 'inventory-scanner-finish'} onClick={() => resumeScanner()}>
+                  {confirmation.registration ? 'Deixar pendente por enquanto' : 'OK, liberar próxima leitura'}
+                </button>
+              </>
+            )}
+          </section>
+        )}
 
         <p className={error ? 'inventory-scanner-status inventory-scanner-error' : 'inventory-scanner-status'}>
           {error || status}
@@ -251,7 +311,7 @@ export default function InventoryQrScanner({ onDetected, onClose }: InventoryQrS
           Para contar outra unidade com o mesmo QR, afaste a etiqueta da câmera e aproxime novamente.
         </p>
 
-        <button type="button" className="inventory-scanner-finish" onClick={closeScanner}>
+        <button type="button" className="inventory-scanner-finish" onClick={closeScanner} disabled={saving}>
           Voltar para a lista temporária
         </button>
       </section>
