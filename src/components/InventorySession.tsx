@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
-import { removeProduct, saveProductsBatch } from '../lib/db';
+import { listProducts, removeProduct, saveProductsBatch } from '../lib/db';
+import { createCanonicalProductId } from '../lib/product-identity';
 import { parseInventoryQr } from '../lib/qr';
 import type { Product } from '../types';
 import InventoryManualEntry, {
   MANUAL_ENTRY_REASON_LABELS,
   type ManualEntryReason,
+  type ManualInventoryEntry,
+  type PendingInventoryLot,
 } from './InventoryManualEntry';
 import InventoryQrScanner from './InventoryQrScanner';
 import './InventorySession.css';
@@ -17,6 +20,8 @@ export type TemporaryInventoryRow = {
   name: string;
   batch: string;
   expiryDate: string;
+  location?: string;
+  newLotSourceId?: string;
   systemQuantity: number;
   countedQuantity: number;
   qrCount?: number;
@@ -109,6 +114,13 @@ function productIsInUse(product: Product): boolean {
   return product.availabilityStatus === 'in-use';
 }
 
+function isNewLotReady(row: TemporaryInventoryRow, productsById: Map<string, Product>): boolean {
+  return !row.registeredAtStart
+    && row.countedQuantity > 0
+    && Boolean(row.newLotSourceId && productsById.has(row.newLotSourceId))
+    && Boolean(row.batch?.trim() && row.expiryDate?.trim() && row.location?.trim());
+}
+
 function productToInventoryRow(product: Product): TemporaryInventoryRow {
   return {
     productId: product.id,
@@ -116,6 +128,7 @@ function productToInventoryRow(product: Product): TemporaryInventoryRow {
     name: product.name,
     batch: product.batch,
     expiryDate: product.expiryDate,
+    location: product.location,
     systemQuantity: product.quantity,
     countedQuantity: 0,
     qrCount: 0,
@@ -131,6 +144,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
   const [message, setMessage] = useState('');
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualEntryOpen, setManualEntryOpen] = useState(false);
+  const [resolvingRowId, setResolvingRowId] = useState<string | null>(null);
   const [updating, setUpdating] = useState(false);
 
   const productsById = useMemo(
@@ -147,6 +161,19 @@ export default function InventorySession({ open, products, onClose }: InventoryS
     () => products.filter((product) => snapshotProductIds.has(product.id)),
     [products, snapshotProductIds],
   );
+
+  const pendingLot = useMemo<PendingInventoryLot | undefined>(() => {
+    const row = session.rows.find((item) => item.productId === resolvingRowId);
+    if (!row || row.registeredAtStart || row.countedQuantity <= 0) return undefined;
+    return {
+      productId: row.productId,
+      ecode: row.ecode,
+      batch: row.batch,
+      expiryDate: row.expiryDate,
+      location: row.location,
+      countedQuantity: row.countedQuantity,
+    };
+  }, [session.rows, resolvingRowId]);
 
   useEffect(() => {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
@@ -221,8 +248,14 @@ export default function InventorySession({ open, products, onClose }: InventoryS
   }, [session.rows]);
 
   const unregisteredCount = useMemo(
-    () => session.rows.filter((row) => !row.registeredAtStart && row.countedQuantity > 0).length,
-    [session.rows],
+    () => session.rows.filter((row) => !row.registeredAtStart
+      && row.countedQuantity > 0 && !isNewLotReady(row, productsById)).length,
+    [session.rows, productsById],
+  );
+
+  const newLotCount = useMemo(
+    () => session.rows.filter((row) => isNewLotReady(row, productsById)).length,
+    [session.rows, productsById],
   );
 
   const missingCount = useMemo(
@@ -252,102 +285,216 @@ export default function InventorySession({ open, products, onClose }: InventoryS
       `Fotografia do estoque criada com ${snapshotRows.length} lote(s). Agora as leituras representam o que foi encontrado fisicamente.`,
     );
     setManualEntryOpen(false);
+    setResolvingRowId(null);
     setScannerOpen(true);
   }
 
-  function countQrCode(rawValue: string) {
-    try {
-      const qr = parseInventoryQr(rawValue);
-      const matchingRows = session.rows.filter(
+  function countQrCode(qr: ReturnType<typeof parseInventoryQr>) {
+    const matchingRows = session.rows.filter(
+      (row) => normalize(row.ecode) === qr.ecode && normalize(row.batch) === qr.batch,
+    );
+    const targetRow = matchingRows.find((row) => !row.protectedInUse) ?? matchingRows[0];
+    const knownProduct = products.find((product) => normalize(product.ecode) === qr.ecode);
+    const rowId = targetRow?.productId ?? `not-registered:${qr.ecode}:${qr.batch}`;
+    const nextQuantity = (targetRow?.countedQuantity ?? 0) + 1;
+
+    setSession((current) => {
+      const currentMatches = current.rows.filter(
         (row) => normalize(row.ecode) === qr.ecode && normalize(row.batch) === qr.batch,
       );
-      const targetRow = matchingRows.find((row) => !row.protectedInUse) ?? matchingRows[0];
-      const knownProduct = products.find((product) => normalize(product.ecode) === qr.ecode);
-      const rowId = targetRow?.productId ?? `not-registered:${qr.ecode}:${qr.batch}`;
-      const nextQuantity = (targetRow?.countedQuantity ?? 0) + 1;
+      const currentTarget = currentMatches.find((row) => !row.protectedInUse) ?? currentMatches[0];
+
+      if (currentTarget) {
+        return {
+          ...current,
+          status: 'counting',
+          rows: current.rows.map((row) => (
+            row.productId === currentTarget.productId
+              ? {
+                  ...row,
+                  countedQuantity: row.countedQuantity + 1,
+                  qrCount: (row.qrCount ?? 0) + 1,
+                }
+              : row
+          )),
+        };
+      }
+
+      const existingUnknown = current.rows.find((row) => row.productId === rowId);
+      if (existingUnknown) {
+        return {
+          ...current,
+          status: 'counting',
+          rows: current.rows.map((row) => (
+            row.productId === rowId
+              ? {
+                  ...row,
+                  countedQuantity: row.countedQuantity + 1,
+                  qrCount: (row.qrCount ?? 0) + 1,
+                }
+              : row
+          )),
+        };
+      }
+
+      const newRow: TemporaryInventoryRow = {
+        productId: rowId,
+        ecode: qr.ecode,
+        name: knownProduct?.name ?? 'Produto não cadastrado',
+        batch: qr.batch,
+        expiryDate: '',
+        systemQuantity: 0,
+        countedQuantity: 1,
+        qrCount: 1,
+        manualCount: 0,
+        manualReasons: [],
+        registeredAtStart: false,
+        protectedInUse: false,
+      };
+
+      return { ...current, status: 'counting', rows: [...current.rows, newRow] };
+    });
+
+    if (targetRow) {
+      if (targetRow.protectedInUse) {
+        setMessage(`${targetRow.name}, lote ${qr.batch}: leitura registrada, mas o item está marcado como Em uso e será preservado.`);
+      } else {
+        setMessage(`${targetRow.name}, lote ${qr.batch}: ${nextQuantity} unidade(s) encontrada(s) fisicamente.`);
+      }
+    } else if (knownProduct) {
+      setMessage(`Lote ${qr.batch} do E-code ${qr.ecode} não fazia parte da fotografia inicial. A leitura foi separada para revisão.`);
+    } else {
+      setMessage(`E-code ${qr.ecode}, lote ${qr.batch}, não estava cadastrado no início do inventário. A leitura foi separada para revisão.`);
+    }
+    return {
+      name: targetRow?.name ?? knownProduct?.name ?? 'Produto não cadastrado',
+      ecode: qr.ecode,
+      batch: qr.batch,
+      expiry: formatExpiryDate(targetRow?.expiryDate || qr.expiryDate || ''),
+      quantity: nextQuantity,
+      note: targetRow?.protectedInUse
+        ? 'Produto em uso. O registro no estoque será preservado.'
+        : !targetRow || targetRow.registeredAtStart === false
+          ? 'Lote fora da lista inicial do inventário. Será separado para revisão.'
+          : undefined,
+    };
+  }
+
+  function addManualProduct(entry: ManualInventoryEntry): boolean {
+    if (entry.kind === 'resolve-pending') {
+      const base = productsById.get(entry.baseProductId);
+      const row = session.rows.find((item) => item.productId === entry.productId);
+      const location = entry.location.trim();
+      const expiry = entry.expiryDate;
+      if (!base || !snapshotProductIds.has(base.id) || !row || row.registeredAtStart
+        || row.countedQuantity <= 0 || normalize(base.ecode) !== normalize(row.ecode)
+        || normalize(entry.batch) !== normalize(row.batch)) {
+        setMessage('Não foi possível identificar o lote pendente e o produto de referência do mesmo E-code.');
+        return false;
+      }
+      if (!location || !/^\d{4}-\d{2}-\d{2}$/.test(expiry) || Number.isNaN(Date.parse(expiry))
+        || new Date(expiry).toISOString().slice(0, 10) !== expiry) {
+        setMessage('Informe validade e prateleira válidas antes de resolver o lote.');
+        return false;
+      }
+      const duplicate = session.rows.some((item) => item.productId !== row.productId
+        && normalize(item.ecode) === normalize(row.ecode)
+        && normalize(item.batch) === normalize(row.batch));
+      if (duplicate) {
+        setMessage('Existe outra linha com esse E-code e lote. Revise antes de continuar.');
+        return false;
+      }
+      setSession((current) => ({
+        ...current,
+        rows: current.rows.map((item) => item.productId === row.productId
+          ? { ...item, name: base.name, newLotSourceId: base.id, expiryDate: expiry, location }
+          : item),
+      }));
+      setMessage(`Lote ${row.batch} regularizado: ${row.countedQuantity} unidade(s) já lida(s) foram preservadas. Agora está pronto para o cadastro ao concluir o inventário.`);
+      return true;
+    }
+    const productId = entry.kind === 'existing' ? entry.productId : entry.baseProductId;
+    const product = productsById.get(productId);
+    if (!product || !snapshotProductIds.has(productId)) {
+      setMessage('O produto selecionado não fazia parte da fotografia inicial deste inventário.');
+      return false;
+    }
+
+    const safeQuantity = Math.max(1, Math.floor(Number(entry.quantity) || 1));
+
+    if (entry.kind === 'new-lot') {
+      const batch = normalize(entry.batch);
+      const location = entry.location.trim();
+      const expiryDate = entry.expiryDate;
+      const rowId = `not-registered:${normalize(product.ecode)}:${batch}`;
+
+      if (!batch || !location || !expiryDate) {
+        setMessage('Informe lote novo, validade e prateleira.');
+        return false;
+      }
+
+      const matchingRegistered = session.rows.find((row) => (
+        row.registeredAtStart
+        && normalize(row.ecode) === normalize(product.ecode)
+        && normalize(row.batch) === batch
+      ));
+      if (matchingRegistered || products.some((item) => (
+        normalize(item.ecode) === normalize(product.ecode)
+        && normalize(item.batch) === batch
+      ))) {
+        setMessage('Esse lote já está cadastrado. Selecione o lote existente para fazer a contagem.');
+        return false;
+      }
+
+      const pending = session.rows.find((row) => row.productId === rowId);
+      if (pending && ((pending.expiryDate && pending.expiryDate !== expiryDate)
+        || (pending.location && normalize(pending.location) !== normalize(location)))) {
+        setMessage('Já existe uma contagem para esse lote com outra validade ou prateleira. Confira o registro pendente.');
+        return false;
+      }
 
       setSession((current) => {
-        const currentMatches = current.rows.filter(
-          (row) => normalize(row.ecode) === qr.ecode && normalize(row.batch) === qr.batch,
-        );
-        const currentTarget = currentMatches.find((row) => !row.protectedInUse) ?? currentMatches[0];
-
-        if (currentTarget) {
+        const existing = current.rows.find((row) => row.productId === rowId);
+        if (existing) {
           return {
             ...current,
-            status: 'counting',
-            rows: current.rows.map((row) => (
-              row.productId === currentTarget.productId
-                ? {
-                    ...row,
-                    countedQuantity: row.countedQuantity + 1,
-                    qrCount: (row.qrCount ?? 0) + 1,
-                  }
-                : row
-            )),
-          };
-        }
-
-        const existingUnknown = current.rows.find((row) => row.productId === rowId);
-        if (existingUnknown) {
-          return {
-            ...current,
-            status: 'counting',
-            rows: current.rows.map((row) => (
-              row.productId === rowId
-                ? {
-                    ...row,
-                    countedQuantity: row.countedQuantity + 1,
-                    qrCount: (row.qrCount ?? 0) + 1,
-                  }
-                : row
-            )),
+            rows: current.rows.map((row) => row.productId === rowId
+              ? {
+                  ...row,
+                  name: product.name,
+                  expiryDate,
+                  location,
+                  newLotSourceId: product.id,
+                  countedQuantity: row.countedQuantity + safeQuantity,
+                  manualCount: (row.manualCount ?? 0) + safeQuantity,
+                  manualReasons: [...new Set([...(row.manualReasons ?? []), entry.reason])],
+                }
+              : row),
           };
         }
 
         const newRow: TemporaryInventoryRow = {
           productId: rowId,
-          ecode: qr.ecode,
-          name: knownProduct?.name ?? 'Produto não cadastrado',
-          batch: qr.batch,
-          expiryDate: '',
+          ecode: product.ecode,
+          name: product.name,
+          batch,
+          expiryDate,
+          location,
+          newLotSourceId: product.id,
           systemQuantity: 0,
-          countedQuantity: 1,
-          qrCount: 1,
-          manualCount: 0,
-          manualReasons: [],
+          countedQuantity: safeQuantity,
+          qrCount: 0,
+          manualCount: safeQuantity,
+          manualReasons: [entry.reason],
           registeredAtStart: false,
           protectedInUse: false,
         };
 
-        return { ...current, status: 'counting', rows: [...current.rows, newRow] };
+        return { ...current, rows: [...current.rows, newRow] };
       });
-
-      if (targetRow) {
-        if (targetRow.protectedInUse) {
-          setMessage(`${targetRow.name}, lote ${qr.batch}: leitura registrada, mas o item está marcado como Em uso e será preservado.`);
-        } else {
-          setMessage(`${targetRow.name}, lote ${qr.batch}: ${nextQuantity} unidade(s) encontrada(s) fisicamente.`);
-        }
-      } else if (knownProduct) {
-        setMessage(`Lote ${qr.batch} do E-code ${qr.ecode} não fazia parte da fotografia inicial. A leitura foi separada para revisão.`);
-      } else {
-        setMessage(`E-code ${qr.ecode}, lote ${qr.batch}, não estava cadastrado no início do inventário. A leitura foi separada para revisão.`);
-      }
-    } catch (error) {
-      console.error(error);
-      setMessage(error instanceof Error ? error.message : 'O QR Code lido não possui o formato esperado.');
+      setMessage(`${product.name}, lote novo ${batch}: ${safeQuantity} unidade(s) na contagem. O cadastro oficial só ocorrerá ao concluir o inventário.`);
+      return true;
     }
-  }
-
-  function addManualProduct(productId: string, quantity: number, reason: ManualEntryReason) {
-    const product = productsById.get(productId);
-    if (!product || !snapshotProductIds.has(productId)) {
-      setMessage('O produto selecionado não fazia parte da fotografia inicial deste inventário.');
-      return;
-    }
-
-    const safeQuantity = Math.max(1, Math.floor(Number(quantity) || 1));
 
     setSession((current) => {
       const existingIndex = current.rows.findIndex((row) => row.productId === product.id);
@@ -359,9 +506,9 @@ export default function InventorySession({ open, products, onClose }: InventoryS
         ...rows[existingIndex],
         countedQuantity: rows[existingIndex].countedQuantity + safeQuantity,
         manualCount: (rows[existingIndex].manualCount ?? 0) + safeQuantity,
-        manualReasons: currentReasons.includes(reason)
+        manualReasons: currentReasons.includes(entry.reason)
           ? currentReasons
-          : [...currentReasons, reason],
+          : [...currentReasons, entry.reason],
       };
       return { ...current, rows };
     });
@@ -369,8 +516,9 @@ export default function InventorySession({ open, products, onClose }: InventoryS
     if (productIsInUse(product)) {
       setMessage(`${product.name}, lote ${product.batch}: leitura manual registrada, mas o item Em uso será preservado sem alteração.`);
     } else {
-      setMessage(`${product.name}, lote ${product.batch}: ${safeQuantity} unidade(s) adicionada(s) à contagem por “${MANUAL_ENTRY_REASON_LABELS[reason]}”.`);
+      setMessage(`${product.name}, lote ${product.batch}: ${safeQuantity} unidade(s) adicionada(s) à contagem por “${MANUAL_ENTRY_REASON_LABELS[entry.reason]}”.`);
     }
+    return true;
   }
 
   function changeCount(productId: string, delta: number) {
@@ -403,6 +551,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
 
     setScannerOpen(false);
     setManualEntryOpen(false);
+    setResolvingRowId(null);
     setSession((current) => ({ ...current, status: 'review' }));
     setMessage('Leitura finalizada. Revise encontrados, divergências e itens não encontrados antes de concluir.');
   }
@@ -425,6 +574,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
 
     setScannerOpen(false);
     setManualEntryOpen(false);
+    setResolvingRowId(null);
     setSession(EMPTY_SESSION);
     window.localStorage.removeItem(STORAGE_KEY);
     setMessage('Inventário temporário cancelado. Nenhum dado do estoque oficial foi modificado.');
@@ -433,12 +583,14 @@ export default function InventorySession({ open, products, onClose }: InventoryS
   async function updateStock() {
     if (updating || session.status !== 'review' || !session.rows.length) return;
 
-    const unresolvedRows = session.rows.filter((row) => !row.registeredAtStart && row.countedQuantity > 0);
+    const unresolvedRows = session.rows.filter((row) => !row.registeredAtStart
+      && row.countedQuantity > 0 && !isNewLotReady(row, productsById));
     if (unresolvedRows.length) {
-      setMessage(`Existem ${unresolvedRows.length} lote(s) que não faziam parte do estoque inicial. Resolva-os antes de concluir.`);
+      setMessage(`Existem ${unresolvedRows.length} lote(s) sem cadastro completo. Informe validade e prateleira antes de concluir.`);
       return;
     }
 
+    const newLotRows = session.rows.filter((row) => isNewLotReady(row, productsById));
     const stockRows = session.rows.filter((row) => row.registeredAtStart && !row.protectedInUse);
     const missingRows = stockRows.filter((row) => row.countedQuantity === 0);
     const changedRows = stockRows.filter(
@@ -449,10 +601,47 @@ export default function InventorySession({ open, products, onClose }: InventoryS
     );
     const protectedRows = session.rows.filter((row) => row.registeredAtStart && row.protectedInUse);
 
+    // Never overwrite an independently registered lot with a temporary count.
+    if (newLotRows.length) {
+      const currentProducts = await listProducts();
+      const collision = newLotRows.find((row) => currentProducts.some((item) => (
+        normalize(item.ecode) === normalize(row.ecode)
+        && normalize(item.batch) === normalize(row.batch)
+      )));
+      if (collision) {
+        setMessage(`O lote ${collision.batch} já existe no estoque oficial. Confira o cadastro antes de concluir para evitar substituição de dados.`);
+        return;
+      }
+    }
+
     const updatedAt = new Date().toISOString();
     const updatedProducts = changedRows.flatMap((row) => {
       const product = productsById.get(row.productId);
       return product ? [{ ...product, quantity: row.countedQuantity, updatedAt }] : [];
+    });
+    const newProducts: Product[] = newLotRows.flatMap((row) => {
+      const base = productsById.get(row.newLotSourceId ?? '');
+      if (!base) return [];
+      const candidate: Product = {
+        ...base,
+        id: createCanonicalProductId({ ecode: row.ecode, batch: row.batch, name: base.name }),
+        ecode: row.ecode,
+        name: base.name,
+        batch: row.batch,
+        expiryDate: row.expiryDate,
+        location: row.location ?? base.location,
+        quantity: row.countedQuantity,
+        availabilityStatus: 'stock',
+        currentUsage: undefined,
+        usageHistory: [],
+        supplierBatch: undefined,
+        qrPrefix: undefined,
+        qrRaw: undefined,
+        notes: '',
+        createdAt: updatedAt,
+        updatedAt,
+      };
+      return [candidate];
     });
 
     const confirmationLines = [
@@ -460,6 +649,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
       '',
       `${unchangedRows.length} lote(s) conferido(s) sem alteração.`,
       `${updatedProducts.length} lote(s) terão a quantidade ajustada.`,
+      `${newProducts.length} lote(s) NOVOS serão cadastrados separadamente.`,
       `${missingRows.length} lote(s) não encontrado(s) serão EXCLUÍDOS do estoque oficial.`,
       `${protectedRows.length} lote(s) marcados como Em uso serão preservados.`,
       '',
@@ -472,8 +662,9 @@ export default function InventorySession({ open, products, onClose }: InventoryS
     setMessage('Aplicando a conferência ao estoque oficial...');
 
     try {
-      const saveResult = updatedProducts.length
-        ? await saveProductsBatch(updatedProducts)
+      const toSave = [...updatedProducts, ...newProducts];
+      const saveResult = toSave.length
+        ? await saveProductsBatch(toSave)
         : { saved: 0, syncState: 'local' as const };
 
       let deleted = 0;
@@ -494,7 +685,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
           : '';
 
       setMessage(
-        `Inventário concluído: ${unchangedRows.length} conferido(s), ${saveResult.saved} ajustado(s), ${deleted} excluído(s) e ${protectedRows.length} em uso preservado(s).${syncMessage}`,
+        `Inventário concluído: ${unchangedRows.length} conferido(s), ${updatedProducts.length} ajustado(s), ${newProducts.length} lote(s) novo(s), ${deleted} excluído(s) e ${protectedRows.length} em uso preservado(s).${syncMessage}`,
       );
 
       window.setTimeout(() => window.location.reload(), 1500);
@@ -525,9 +716,11 @@ export default function InventorySession({ open, products, onClose }: InventoryS
 
       {manualEntryOpen && session.status !== 'ready' && (
         <InventoryManualEntry
+          key={resolvingRowId ?? 'manual-add'}
           products={manualEntryProducts}
+          pendingLot={pendingLot}
           onAdd={addManualProduct}
-          onClose={() => setManualEntryOpen(false)}
+          onClose={() => { setManualEntryOpen(false); setResolvingRowId(null); }}
         />
       )}
 
@@ -602,16 +795,18 @@ export default function InventorySession({ open, products, onClose }: InventoryS
                       ? `${unregisteredCount} lote(s) precisam de correção`
                       : missingCount
                         ? `${missingCount} lote(s) não encontrados serão excluídos`
-                        : 'Conferência pronta para aplicar'}
+                        : newLotCount
+                          ? `${newLotCount} lote(s) novo(s) aguardando cadastro`
+                          : 'Conferência pronta para aplicar'}
                   </strong>
                   <span>
                     {unregisteredCount
-                      ? 'Resolva os materiais que não faziam parte da fotografia inicial antes de concluir.'
-                      : `Quantidades divergentes serão ajustadas. ${protectedInUseCount} lote(s) Em uso serão preservados.`}
+                      ? 'Na tabela, toque em “Completar cadastro” em cada lote não cadastrado. As leituras existentes serão mantidas.'
+                      : `Quantidades divergentes serão ajustadas. ${newLotCount} lote(s) novo(s) serão cadastrados após confirmação. ${protectedInUseCount} lote(s) Em uso serão preservados.`}
                   </span>
                 </div>
                 <div className="inventory-review-manual">
-                  <button className="inventory-manual-open" type="button" onClick={() => setManualEntryOpen(true)} disabled={updating}>
+                  <button className="inventory-manual-open" type="button" onClick={() => { setResolvingRowId(null); setManualEntryOpen(true); }} disabled={updating}>
                     Adicionar item esquecido
                   </button>
                 </div>
@@ -650,7 +845,21 @@ export default function InventorySession({ open, products, onClose }: InventoryS
                             {row.protectedInUse ? (
                               <span className="inventory-source-badge manual">Em uso · preservado</span>
                             ) : !row.registeredAtStart ? (
-                              <span className="inventory-source-badge manual">Não cadastrado</span>
+                              <div className="inventory-pending-actions">
+                                <span className="inventory-source-badge manual">
+                                  {isNewLotReady(row, productsById) ? 'Novo lote · pendente' : 'Não cadastrado'}
+                                </span>
+                                {!isNewLotReady(row, productsById) && row.countedQuantity > 0 && (
+                                  <button
+                                    className="inventory-resolve-action"
+                                    type="button"
+                                    disabled={updating}
+                                    onClick={() => { setResolvingRowId(row.productId); setManualEntryOpen(true); }}
+                                  >
+                                    Completar cadastro
+                                  </button>
+                                )}
+                              </div>
                             ) : row.countedQuantity === 0 ? (
                               <span className="inventory-source-badge manual">Não encontrado</span>
                             ) : (
@@ -666,7 +875,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
                             )}
                           </div>
                         </td>
-                        <td data-label="Sistema">{row.registeredAtStart ? row.systemQuantity : 'Não cadastrado'}</td>
+                        <td data-label="Sistema">{row.registeredAtStart ? row.systemQuantity : 'Novo lote'}</td>
                         <td data-label="Conferido">
                           <div className="inventory-count-control">
                             <button
@@ -724,7 +933,7 @@ export default function InventorySession({ open, products, onClose }: InventoryS
               onClick={() => void updateStock()}
               disabled={!canUpdate}
               title={unregisteredCount
-                ? 'Resolva os materiais não cadastrados antes de concluir'
+                ? 'Toque em Completar cadastro nos lotes não cadastrados antes de concluir'
                 : 'Aplicar a conferência completa ao estoque oficial'}
             >
               {updating ? 'Aplicando...' : 'Concluir inventário'}
